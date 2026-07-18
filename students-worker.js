@@ -33,7 +33,7 @@ const DEFAULT_CFG = {
   premiumDailyRequests: 300,
   maxQuizQuestions: 15,
   diagnosticQuestionsPerSubject: 4,
-  lessonMaxTokens: 1100,
+  lessonMaxTokens: 1500,
   quizMaxTokens: 3200,
   diagMaxTokens: 3600,
   roadmapMaxTokens: 2000,
@@ -248,6 +248,25 @@ function jsonOut(text) {
   const r2 = repairTruncated(t);
   if (r2) { try { return JSON.parse(r2); } catch (e) {} }
   return null;
+}
+// Complete a long text answer that got cut off at the token limit, then
+// stitch the halves together. Up to two continuations - protects free keys.
+async function callText(env, cfg, messages, maxTokens, premium) {
+  let r = await callLLM(env, cfg, messages, maxTokens, premium);
+  if (!r.ok) return r;
+  let full = r.text;
+  let loops = 0;
+  while (r.finish === "length" && loops < 2) {
+    loops++;
+    const cont = await callLLM(env, cfg, messages.concat([
+      { role: "assistant", content: full.slice(-1500) },
+      { role: "user", content: "Continue exactly where you stopped. Do not repeat anything, do not restart - just carry on to the end." }
+    ]), maxTokens, premium);
+    if (!cont.ok || !cont.text) break;
+    full += cont.text;
+    r = cont;
+  }
+  return { ok: true, text: full, provider: r.provider };
 }
 async function callJSON(env, cfg, sys, user, maxTokens, premium) {
   const messages = [
@@ -592,10 +611,10 @@ async function hLesson(env, cfg, uid, profile, body) {
   const subject = String(body.subject || "").slice(0, 40);
   const topic = String(body.topic || "").slice(0, 80);
   if (!subject || !topic) return friendly("Tell me the subject and topic for the lesson.");
-  const r = await callLLM(env, cfg, [
+  const r = await callText(env, cfg, [
     { role: "system", content: cfg.teacherVoice },
     { role: "user", content: "Teach a Grade " + ((profile && profile.grade) || "9") + " Zambian student the topic \"" + topic + "\" in " + subject +
-      ". A short micro-lesson: simple explanation with ONE local Zambian example, then 2 quick check questions with answers at the end. Use LaTeX for any math (inline \\( ... \\), display $$ ... $$)." }
+      ". A focused micro-lesson: a clear explanation with ONE local Zambian example, then 2 quick check questions with their answers at the end. Finish completely - never stop mid-sentence. Use LaTeX for any math (inline \\( ... \\), display $$ ... $$)." }
   ], cfg.lessonMaxTokens, profile && profile.plan === "premium");
   if (!r.ok) return friendly(r.error);
   return json({ ok: true, lesson: r.text, subject, topic });
@@ -609,7 +628,7 @@ async function hReport(env, cfg, uid, profile, body) {
   if (!subj.length) return friendly("There is no learning data yet. A diagnostic or a quiz creates the first report.");
   const red = Object.values(twin.memory || {}).filter(it => heatColor(it) === "red").map(it => it.topic).slice(0, 6);
   const parent = body.parentMode === true;
-  const r = await callLLM(env, cfg, [
+  const r = await callText(env, cfg, [
     { role: "system", content: cfg.teacherVoice },
     { role: "user", content: (parent
       ? "Write a short progress report FOR A PARENT with limited time. Very simple words, no percentages jargon - explain what the child is good at, what needs help, and ONE practical thing the parent can do this week."
