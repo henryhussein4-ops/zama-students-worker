@@ -33,10 +33,11 @@ const DEFAULT_CFG = {
   premiumDailyRequests: 300,
   maxQuizQuestions: 15,
   diagnosticQuestionsPerSubject: 4,
-  lessonMaxTokens: 900,
-  quizMaxTokens: 1600,
-  roadmapMaxTokens: 1400,
-  reportMaxTokens: 700,
+  lessonMaxTokens: 1100,
+  quizMaxTokens: 3200,
+  diagMaxTokens: 3600,
+  roadmapMaxTokens: 2000,
+  reportMaxTokens: 900,
   reviewIntervalsDays: [1, 3, 7, 14, 30],
   freeProviders: ["gemini", "groq", "cerebras", "openrouter"],
   premiumProviders: ["deepseek", "gemini", "groq", "cerebras", "openrouter"],
@@ -184,7 +185,7 @@ function providerKeys(env, p) {
 const DEAD = new Map();
 function keyDead(p, k) { const d = DEAD.get(p + ":" + k); return d && nowMs() - d < 10 * 60000; }
 function markDead(p, k) { DEAD.set(p + ":" + k, nowMs()); }
-async function callLLM(env, cfg, messages, maxTokens, premium) {
+async function callLLM(env, cfg, messages, maxTokens, premium, wantJson) {
   const order = premium ? cfg.premiumProviders : cfg.freeProviders;
   const t0 = nowMs();
   let lastErr = "no providers";
@@ -201,25 +202,51 @@ async function callLLM(env, cfg, messages, maxTokens, premium) {
         const res = await fetch(ENDPOINTS[p], {
           method: "POST", signal: c.signal,
           headers: { "Content-Type": "application/json", "Authorization": "Bearer " + key },
-          body: JSON.stringify({ model, messages, max_tokens: maxTokens || 900, temperature: 0.6 })
+          body: JSON.stringify(Object.assign(
+            { model, messages, max_tokens: maxTokens || 900, temperature: 0.6 },
+            (wantJson && p !== "openrouter") ? { response_format: { type: "json_object" } } : {}
+          ))
         });
         clearTimeout(tm);
         if (res.status === 429 || res.status === 401 || res.status === 403) { markDead(p, key); lastErr = "provider " + p + " limited"; continue; }
         if (!res.ok) { lastErr = p + " error " + res.status; continue; }
         const d = await res.json();
         const text = d.choices && d.choices[0] && d.choices[0].message && d.choices[0].message.content;
-        if (text) return { ok: true, text: String(text), provider: p };
+        if (text) return { ok: true, text: String(text), provider: p, finish: d.choices[0].finish_reason || "" };
         lastErr = p + " empty";
       } catch (e) { clearTimeout(tm); lastErr = p + " timeout"; }
     }
   }
   return { ok: false, error: lastErr };
 }
+function repairTruncated(t) {
+  // A response cut mid-way still holds complete items - trim to the last
+  // complete object and close every bracket that was left open.
+  const i = t.lastIndexOf("},");
+  if (i === -1) return null;
+  let head = t.slice(0, i + 1);
+  let o = 0, a = 0, inStr = false, escp = false;
+  for (const ch of head) {
+    if (escp) { escp = false; continue; }
+    if (ch === "\\") { escp = true; continue; }
+    if (ch === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (ch === "{") o++; else if (ch === "}") o--;
+    else if (ch === "[") a++; else if (ch === "]") a--;
+  }
+  return head + "]".repeat(Math.max(0, a)) + "}".repeat(Math.max(0, o));
+}
 function jsonOut(text) {
-  let t = String(text || "").trim().replace(/^```(?:json)?\n?/i, "").replace(/```\s*$/, "");
+  let t = String(text || "").trim().replace(/^```(?:json)?\n?/i, "").replace(/```\s*$/, "").trim();
   try { return JSON.parse(t); } catch (e) {}
   const m = t.match(/\{[\s\S]*\}/);
-  if (m) { try { return JSON.parse(m[0]); } catch (e) {} }
+  if (m) {
+    try { return JSON.parse(m[0]); } catch (e) {}
+    const r = repairTruncated(m[0]);
+    if (r) { try { return JSON.parse(r); } catch (e) {} }
+  }
+  const r2 = repairTruncated(t);
+  if (r2) { try { return JSON.parse(r2); } catch (e) {} }
   return null;
 }
 async function callJSON(env, cfg, sys, user, maxTokens, premium) {
@@ -227,14 +254,14 @@ async function callJSON(env, cfg, sys, user, maxTokens, premium) {
     { role: "system", content: sys + "\nReply with STRICT JSON only. No markdown, no commentary, no code fences." },
     { role: "user", content: user }
   ];
-  let r = await callLLM(env, cfg, messages, maxTokens, premium);
+  let r = await callLLM(env, cfg, messages, maxTokens, premium, true);
   if (!r.ok) return r;
   let obj = jsonOut(r.text);
-  if (!obj) {
+  if (!obj && r.finish !== "length") {
     r = await callLLM(env, cfg, messages.concat([
       { role: "assistant", content: r.text.slice(0, 1500) },
       { role: "user", content: "That was not valid JSON. Output ONLY the JSON object, nothing else." }
-    ]), maxTokens, premium);
+    ]), maxTokens, premium, true);
     if (!r.ok) return r;
     obj = jsonOut(r.text);
   }
@@ -376,7 +403,7 @@ async function hDiagnosticStart(env, cfg, uid, profile, body) {
     "Subjects: " + subjects.join(", ") + ". Exactly " + n + " questions per subject following the Zambian curriculum.\n" +
     'JSON shape: {"questions":[{"id":"q1","subject":"Mathematics","topic":"Fractions","type":"mcq","question":"...","options":["A ...","B ...","C ...","D ..."],"answer":"B"}]}\n' +
     'For type "short" omit options and put a model answer in "answer". Mix roughly half mcq, half short. Topics must be real syllabus topics.',
-    1800, profile && profile.plan === "premium");
+    cfg.diagMaxTokens, profile && profile.plan === "premium");
   if (!r.ok) return friendly(r.error);
   const qs = Array.isArray(r.data.questions) ? r.data.questions.slice(0, subjects.length * n) : [];
   if (!qs.length) return friendly("The diagnostic came back empty. Please try again.");
@@ -625,6 +652,20 @@ async function hBucketSave(env, cfg, uid, body) {
   });
   return json({ ok: true, id, sections: chunks.length });
 }
+async function hConfigGet(env, cfg, uid) {
+  if (uid !== ADMIN_UID) return json({ error: "admin only" }, 403);
+  const remote = (await fbGet(env, "studentsConfig")) || {};
+  return json({ ok: true, config: remote, defaults: DEFAULT_CFG, effective: cfg });
+}
+async function hConfigSave(env, cfg, uid, body) {
+  if (uid !== ADMIN_UID) return json({ error: "admin only" }, 403);
+  const patch = body.config;
+  if (!patch || typeof patch !== "object") return friendly("Send config as an object.");
+  delete patch.idToken;
+  const ok = await fbUpdate(env, "studentsConfig", patch);
+  CFG_CACHE = { at: 0, data: null };
+  return ok ? json({ ok: true }) : friendly("Couldn't save the config.");
+}
 async function hBucketList(env, cfg, uid, body) {
   return json({ ok: true, papers: await bucketSearch(env, body.subject, body.grade, body.type, 30) });
 }
@@ -663,6 +704,8 @@ export default {
         case "/student/event": return await hEvent(env, cfg, uid, body);
         case "/bucket/list": return await hBucketList(env, cfg, uid, body);
         case "/bucket/save": return await hBucketSave(env, cfg, uid, body);
+        case "/config/get": return await hConfigGet(env, cfg, uid);
+        case "/config/save": return await hConfigSave(env, cfg, uid, body);
       }
 
       // AI endpoints: budget applies
